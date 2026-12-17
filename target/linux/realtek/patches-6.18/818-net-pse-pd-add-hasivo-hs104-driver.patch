@@ -85,9 +85,9 @@ Signed-off-by: Carlo Szelinsky <github@szelinsky.de>
 +    };
 --- a/drivers/net/pse-pd/Kconfig
 +++ b/drivers/net/pse-pd/Kconfig
-@@ -91,4 +91,11 @@ config PSE_ICPLUS_IP804
+@@ -103,4 +103,11 @@ config PSE_REALTEK_RTL8239
  	  To compile this driver as a module, choose M here: the
- 	  module will be called icplus_ip804.
+ 	  module will be called realtek-rtl8239.
  
 +config PSE_HASIVO_HS104
 +	tristate "Hasivo HS104 PoE PSE Controller"
@@ -99,10 +99,10 @@ Signed-off-by: Carlo Szelinsky <github@szelinsky.de>
  endif
 --- a/drivers/net/pse-pd/Makefile
 +++ b/drivers/net/pse-pd/Makefile
-@@ -11,3 +11,4 @@ obj-$(CONFIG_PSE_PD692X0) += pd692x0.o
- obj-$(CONFIG_PSE_SI3474) += si3474.o
+@@ -12,3 +12,4 @@ obj-$(CONFIG_PSE_SI3474) += si3474.o
  obj-$(CONFIG_PSE_TPS23881) += tps23881.o
  obj-$(CONFIG_PSE_ICPLUS_IP804) += icplus_ip804.o
+ obj-$(CONFIG_PSE_REALTEK_RTL8239) += realtek-rtl8239.o
 +obj-$(CONFIG_PSE_HASIVO_HS104) += hasivo_hs104.o
 --- /dev/null
 +++ b/drivers/net/pse-pd/hasivo_hs104.c

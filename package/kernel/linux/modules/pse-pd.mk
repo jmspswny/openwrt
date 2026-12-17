@@ -183,7 +183,7 @@ define KernelPackage/pse-realtek-rtl8239
   SUBMENU:=$(PSE_MENU)
   TITLE:=Realtek RTL8239 PSE controller support
   KCONFIG:=CONFIG_PSE_REALTEK_RTL8239
-  DEPENDS:=@TARGET_realtek +kmod-i2c-core
+  DEPENDS:=+kmod-i2c-core
   FILES:=$(LINUX_DIR)/drivers/net/pse-pd/realtek-rtl8239.ko
   AUTOLOAD:=$(call AutoProbe,realtek-rtl8239)
   $(call AddDepends/pse-pd)

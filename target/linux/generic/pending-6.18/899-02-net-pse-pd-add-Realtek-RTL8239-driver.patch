@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ross Cawston <ross@r-sc.ca>
 Date: Sun, 18 Oct 2026 00:49:59 +0000
-Subject: [PATCH 2/2] net: pse-pd: add Realtek RTL8239 driver
+Subject: [PATCH] net: pse-pd: add Realtek RTL8239 driver
 
 The RTL8239 is an 8-channel IEEE 802.3af/at/bt PSE controller. Some
 Realtek-based PoE switches drive it directly over I2C instead of
@@ -39,6 +39,38 @@ MokerLink POE-10G07110GSM, on which this was tested.
 
 Signed-off-by: Ross Cawston <ross@r-sc.ca>
 ---
+ drivers/net/pse-pd/Kconfig           |   12 +
+ drivers/net/pse-pd/Makefile          |    1 +
+ drivers/net/pse-pd/realtek-rtl8239.c | 1027 ++++++++++++++++++++++++++
+ 3 files changed, 1040 insertions(+)
+ create mode 100644 drivers/net/pse-pd/realtek-rtl8239.c
+
+--- a/drivers/net/pse-pd/Kconfig
++++ b/drivers/net/pse-pd/Kconfig
+@@ -63,4 +63,16 @@ config PSE_ICPLUS_IP804
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called icplus_ip804.
+ 
++config PSE_REALTEK_RTL8239
++	tristate "Realtek RTL8239 PSE controller"
++	depends on I2C
++	select FW_LOADER
++	help
++	  This module provides support for the Realtek RTL8239 PoE PSE
++	  controller, driven directly over I2C without a PSE
++	  microcontroller in front of it.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called realtek-rtl8239.
++
+ endif
+--- a/drivers/net/pse-pd/Makefile
++++ b/drivers/net/pse-pd/Makefile
+@@ -8,3 +8,4 @@ obj-$(CONFIG_PSE_PD692X0) += pd692x0.o
+ obj-$(CONFIG_PSE_SI3474) += si3474.o
+ obj-$(CONFIG_PSE_TPS23881) += tps23881.o
+ obj-$(CONFIG_PSE_ICPLUS_IP804) += icplus_ip804.o
++obj-$(CONFIG_PSE_REALTEK_RTL8239) += realtek-rtl8239.o
 --- /dev/null
 +++ b/drivers/net/pse-pd/realtek-rtl8239.c
 @@ -0,0 +1,1027 @@
@@ -1069,29 +1101,3 @@ Signed-off-by: Ross Cawston <ross@r-sc.ca>
 +MODULE_FIRMWARE("realtek/rtl8239c-bt.bin");
 +MODULE_DESCRIPTION("Realtek RTL8239 PoE PSE controller");
 +MODULE_LICENSE("GPL");
---- a/drivers/net/pse-pd/Kconfig
-+++ b/drivers/net/pse-pd/Kconfig
-@@ -98,4 +98,16 @@ config PSE_HASIVO_HS104
- 	  Support for the Hasivo HS104 PoE PSE Controller chip.
- 	  This driver allows control and monitoring of PoE ports via I2C.
- 
-+config PSE_REALTEK_RTL8239
-+	tristate "Realtek RTL8239 PSE controller"
-+	depends on I2C
-+	select FW_LOADER
-+	help
-+	  This module provides support for the Realtek RTL8239 PoE PSE
-+	  controller, driven directly over I2C without a PSE
-+	  microcontroller in front of it.
-+
-+	  To compile this driver as a module, choose M here: the
-+	  module will be called realtek-rtl8239.
-+
- endif
---- a/drivers/net/pse-pd/Makefile
-+++ b/drivers/net/pse-pd/Makefile
-@@ -12,3 +12,4 @@ obj-$(CONFIG_PSE_SI3474) += si3474.o
- obj-$(CONFIG_PSE_TPS23881) += tps23881.o
- obj-$(CONFIG_PSE_ICPLUS_IP804) += icplus_ip804.o
- obj-$(CONFIG_PSE_HASIVO_HS104) += hasivo_hs104.o
-+obj-$(CONFIG_PSE_REALTEK_RTL8239) += realtek-rtl8239.o
