@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Sweeney <github@jmspswny.com>
+Date: Wed, 16 Dec 2026 14:00:02 -0500
+Subject: [PATCH] net: pse-pd: rtl8239: report a PD only once its class has
+ held
+
+While a port waits in semi-automatic mode, the chip detects and
+classifies the PD again and again, and a class code read in between can
+be off: polled once a second after a switch-off, a class 4 PD read
+0x00 0x00 0x44 0x44 0x44 0x44 0x44 0x44 0xd4 0x44 0x44 0x44. Read at the
+classification event, such a code had a class 4 PD allotted the 15.4 W
+of class 0 instead of 30 W.
+
+Report a detection or class change only once it has read the same on two
+polls in a row, starting over after a switch-off. A code that shows up
+for one poll then no longer reports a wrong class or a disconnection.
+
+Tested with the RTL8238 support later in this series on a UniFi Switch
+Flex with a 46 W budget: over three reboots a class 4 PD was allotted
+30 W each time, and a second class 4 PD was refused with 16 W left
+instead of being allotted 15.4 W.
+
+Signed-off-by: James Sweeney <github@jmspswny.com>
+---
+ drivers/net/pse-pd/realtek-rtl8239.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/pse-pd/realtek-rtl8239.c
++++ b/drivers/net/pse-pd/realtek-rtl8239.c
+@@ -87,6 +87,10 @@
+ #define RTL8239_POWER_OFF_TIMEOUT_MS	500
+ /* ... and how long the chip takes to detect and classify a PD again */
+ #define RTL8239_REDETECT_TIME		(3 * HZ)
++/* ... and for how many polls a detection and class result must hold */
++#define RTL8239_PD_STABLE_POLLS		2
++#define RTL8239_PD_UNKNOWN		0xff	/* no result yet */
++#define RTL8239_PD_NONE			0xfe	/* no PD found */
+ 
+ /* 30.52 uA per LSB, 1.953 mV per LSB, as the vendor firmware scales them */
+ #define RTL8239_UA_PER_LSB_X4096	125000
+@@ -115,6 +119,8 @@ struct rtl8239_priv {
+ 	unsigned long on_since[RTL8239_MAX_CHANS];
+ 	unsigned long off_since[RTL8239_MAX_CHANS];
+ 	u8 pd_class[RTL8239_MAX_CHANS];	/* class of the PD found */
++	u8 pd_seen[RTL8239_MAX_CHANS];	/* last class found, or PD_NONE/UNKNOWN */
++	u8 pd_polls[RTL8239_MAX_CHANS];	/* polls since it changed */
+ };
+ 
+ static struct rtl8239_priv *to_rtl8239(struct pse_controller_dev *pcdev)
+@@ -218,6 +224,7 @@ static int rtl8239_pi_switch_off(struct
+ 	__clear_bit(id, &priv->switched_on);
+ 	__set_bit(id, &priv->redetecting);
+ 	priv->off_since[id] = jiffies;
++	priv->pd_seen[id] = RTL8239_PD_UNKNOWN;
+ 	ret = rtl8239_pi_set_mode(priv, id, RTL8239_OP_MODE_OFF);
+ 	if (ret)
+ 		return ret;
+@@ -662,7 +669,7 @@ static int rtl8239_pi_budget_event(struc
+ 				   unsigned long *event)
+ {
+ 	struct device *dev = priv->pcdev.dev;
+-	u8 pd_class;
++	u8 pd_class, seen;
+ 	int ret;
+ 
+ 	if (test_bit(id, &priv->switched_on)) {
+@@ -716,6 +723,21 @@ static int rtl8239_pi_budget_event(struc
+ 	ret = rtl8239_pi_pd_found(priv, id, &pd_class);
+ 	if (ret < 0)
+ 		return ret;
++
++	/*
++	 * Waiting in semi-automatic mode, the chip detects and classifies the
++	 * PD again and again, and a class code read in between can be off
++	 * (0xd for a class 4 PD): report a result only once it has held.
++	 */
++	seen = ret ? pd_class : RTL8239_PD_NONE;
++	if (seen != priv->pd_seen[id]) {
++		priv->pd_seen[id] = seen;
++		priv->pd_polls[id] = 0;
++	}
++	if (priv->pd_polls[id] < RTL8239_PD_STABLE_POLLS - 1) {
++		priv->pd_polls[id]++;
++		return 0;
++	}
+ 	if (ret == test_bit(id, &priv->pd_found))
+ 		return 0;
+ 
+@@ -982,6 +1004,7 @@ static int rtl8239_probe(struct i2c_clie
+ 			 rtl8239_fw_name(priv));
+ 
+ 	priv->budget = rtl8239_has_supply(dev);
++	memset(priv->pd_seen, RTL8239_PD_UNKNOWN, sizeof(priv->pd_seen));
+ 	ret = rtl8239_enable_channels(priv);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot enable the ports\n");

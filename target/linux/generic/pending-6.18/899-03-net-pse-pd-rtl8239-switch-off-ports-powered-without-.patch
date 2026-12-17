@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Sweeney <github@jmspswny.com>
+Date: Wed, 16 Dec 2026 14:00:01 -0500
+Subject: [PATCH] net: pse-pd: rtl8239: switch off ports powered without a
+ grant
+
+In budget mode the channels wait in semi-automatic mode, which does not
+take power away from a channel that already has it. A port the core has
+not switched on can still be powered from before the driver was bound:
+after a warm reboot that left the firmware running, or when the image is
+missing at probe. The core then shows the port disabled, with nothing
+allotted to it, while it delivers power.
+
+Switch such a port off, as a port found in auto mode already is.
+
+Tested with the RTL8238 support later in this series on a UniFi Switch
+Flex: after a warm reboot with two class 4 PDs powered, both ports were
+off on the first poll and nothing was allotted until the core switched
+them on.
+
+Signed-off-by: James Sweeney <github@jmspswny.com>
+---
+ drivers/net/pse-pd/realtek-rtl8239.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+--- a/drivers/net/pse-pd/realtek-rtl8239.c
++++ b/drivers/net/pse-pd/realtek-rtl8239.c
+@@ -688,13 +688,18 @@ static int rtl8239_pi_budget_event(struc
+ 		return 0;
+ 	}
+ 
+-	/* Back to waiting after a firmware reload or a failed switch-off */
++	/*
++	 * Back to waiting after a firmware reload or a failed switch-off. A
++	 * port the core has not switched on may also still have power from
++	 * before the driver was bound (a warm reboot keeps the chips running),
++	 * which semi-automatic mode does not take away.
++	 */
+ 	ret = rtl8239_pi_get_mode(priv, id);
+ 	if (ret < 0)
+ 		return ret;
+-	if (ret == RTL8239_OP_MODE_AUTO)
++	if (ret == RTL8239_OP_MODE_AUTO || enabled)
+ 		ret = rtl8239_pi_switch_off(priv, id);
+-	else if (ret != RTL8239_OP_MODE_SEMIAUTO && !enabled)
++	else if (ret != RTL8239_OP_MODE_SEMIAUTO)
+ 		ret = rtl8239_pi_set_mode(priv, id, RTL8239_OP_MODE_SEMIAUTO);
+ 	else
+ 		ret = 0;
