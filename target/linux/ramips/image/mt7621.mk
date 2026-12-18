@@ -3391,7 +3391,7 @@ define Device/ubnt_unifi-nanohd
 endef
 TARGET_DEVICES += ubnt_unifi-nanohd
 
-define Device/ubnt_usw-flex
+define Device/ubnt_usw-flex_common
   $(Device/dsa-migration)
   DEVICE_VENDOR := Ubiquiti
   DEVICE_MODEL := UniFi Switch Flex
@@ -3401,7 +3401,18 @@ define Device/ubnt_usw-flex
   KERNEL := kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   IMAGE_SIZE := 14720k
 endef
+
+define Device/ubnt_usw-flex
+  $(Device/ubnt_usw-flex_common)
+endef
 TARGET_DEVICES += ubnt_usw-flex
+
+define Device/ubnt_usw-flex-v2
+  $(Device/ubnt_usw-flex_common)
+  DEVICE_VARIANT := v2
+  DEVICE_PACKAGES += kmod-gpio-latch kmod-pse-realtek-rtl8239
+endef
+TARGET_DEVICES += ubnt_usw-flex-v2
 
 define Device/unielec_u7621-01-16m
   $(Device/dsa-migration)
