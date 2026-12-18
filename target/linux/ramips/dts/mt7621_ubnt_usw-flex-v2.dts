@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7621_ubnt_usw-flex.dtsi"
+
+/ {
+	model = "Ubiquiti UniFi Switch Flex v2";
+	compatible = "ubnt,usw-flex-v2", "mediatek,mt7621-soc";
+
+	/* Flip-flop that switches the PSE supply: data on GPIO 7, clock on 8 */
+	pse_latch: pse-latch {
+		compatible = "gpio-latch";
+		gpio-controller;
+		#gpio-cells = <2>;
+		clk-gpios = <&gpio 8 GPIO_ACTIVE_HIGH>;
+		latched-gpios = <&gpio 7 GPIO_ACTIVE_HIGH>;
+		setup-duration-ns = <100>;
+		clock-duration-ns = <100>;
+	};
+
+	pse_vdd: regulator-pse-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "pse-vdd";
+		gpio = <&pse_latch 0 GPIO_ACTIVE_LOW>;
+		regulator-boot-on;
+	};
+};
+
+&i2c_pse {
+	/*
+	 * The PSE firmware (22 KB) is downloaded after every power-on of the
+	 * PSE: at 100 kHz this takes about 3 s, at 10 kHz about 21 s
+	 */
+	i2c-gpio,delay-us = <5>;
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	ethernet-pse@20 {
+		compatible = "realtek,rtl8238";
+		reg = <0x20>;
+		vdd-supply = <&pse_vdd>;
+
+		channels {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			pse_ch0: channel@0 {
+				reg = <0>;
+			};
+
+			pse_ch1: channel@1 {
+				reg = <1>;
+			};
+
+			pse_ch2: channel@2 {
+				reg = <2>;
+			};
+
+			pse_ch3: channel@3 {
+				reg = <3>;
+			};
+		};
+
+		pse-pis {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			pse_pi0: pse-pi@0 {
+				reg = <0>;
+				#pse-cells = <0>;
+				pairset-names = "alternative-a";
+				pairsets = <&pse_ch0>;
+			};
+
+			pse_pi1: pse-pi@1 {
+				reg = <1>;
+				#pse-cells = <0>;
+				pairset-names = "alternative-a";
+				pairsets = <&pse_ch1>;
+			};
+
+			pse_pi2: pse-pi@2 {
+				reg = <2>;
+				#pse-cells = <0>;
+				pairset-names = "alternative-a";
+				pairsets = <&pse_ch2>;
+			};
+
+			pse_pi3: pse-pi@3 {
+				reg = <3>;
+				#pse-cells = <0>;
+				pairset-names = "alternative-a";
+				pairsets = <&pse_ch3>;
+			};
+		};
+	};
+};
+
+&ethphy0 {
+	pses = <&pse_pi0>;	/* lan5 */
+};
+
+&ethphy1 {
+	pses = <&pse_pi1>;	/* lan4 */
+};
+
+&ethphy2 {
+	pses = <&pse_pi2>;	/* lan3 */
+};
+
+&ethphy3 {
+	pses = <&pse_pi3>;	/* lan2 */
+};
