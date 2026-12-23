@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Sweeney <github@jmspswny.com>
+Date: Wed, 16 Dec 2026 14:00:03 -0500
+Subject: [PATCH] dt-bindings: net: pse-pd: realtek,rtl8239: add vdd-supply
+
+Some boards switch the power of the PSE chips, which then don't answer
+on the bus until it is on; on the Ubiquiti UniFi Switch Flex it is a GPIO
+latch. Describe it as an optional vdd-supply.
+
+Signed-off-by: James Sweeney <github@jmspswny.com>
+---
+ .../devicetree/bindings/net/pse-pd/realtek,rtl8239.yaml       | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+--- a/Documentation/devicetree/bindings/net/pse-pd/realtek,rtl8239.yaml
++++ b/Documentation/devicetree/bindings/net/pse-pd/realtek,rtl8239.yaml
+@@ -45,6 +45,10 @@ properties:
+ 
+   poll-interval-ms: true
+ 
++  vdd-supply:
++    description: Supply that powers the chips. When present, it is
++      enabled before the chips are accessed.
++
+   channels:
+     description: |
+       The delivery channels wired to ports. PSE PIs reference them through

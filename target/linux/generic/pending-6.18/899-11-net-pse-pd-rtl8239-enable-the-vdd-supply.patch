@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Sweeney <github@jmspswny.com>
+Date: Wed, 16 Dec 2026 14:00:04 -0500
+Subject: [PATCH] net: pse-pd: rtl8239: enable the vdd supply
+
+Enable the optional vdd supply before the chips are accessed, and give
+chips that were just powered up up to a second to answer the ID read.
+Unbinding the driver then powers the chips down, and binding powers them
+up again from the loader.
+
+Tested on a UniFi Switch Flex, with a regulator-fixed on a gpio-latch:
+unbinding switched the regulator off and the chip left the bus; binding
+brought it up from the loader, loaded the firmware and restored the
+ports.
+
+Signed-off-by: James Sweeney <github@jmspswny.com>
+---
+ drivers/net/pse-pd/realtek-rtl8239.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+--- a/drivers/net/pse-pd/realtek-rtl8239.c
++++ b/drivers/net/pse-pd/realtek-rtl8239.c
+@@ -38,6 +38,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pse-pd/pse.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+ 
+@@ -80,6 +81,7 @@
+ #define RTL8239_FW_HDR_LEN		16
+ #define RTL8239_FW_RUN_TIMEOUT_MS	1000
+ #define RTL8239_FW_TRIES		3
++#define RTL8239_POWER_UP_TIMEOUT_US	USEC_PER_SEC
+ #define RTL8239_FW_CHECK_INTERVAL	(30 * HZ)
+ 
+ /* Budget mode: how long a port switched on may take to deliver power */
+@@ -1030,9 +1032,18 @@ static int rtl8239_probe(struct i2c_clie
+ 	if (ret)
+ 		return ret;
+ 
++	/* Optional: the supply that powers the chips, a GPIO latch on the Flex */
++	ret = devm_regulator_get_enable_optional(dev, "vdd");
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(dev, ret, "cannot enable the vdd supply\n");
++
+ 	for (i = 0; i < 2; i++) {
+-		id = rtl8239_read(priv, i, RTL8239_REG_ID);
+-		if (id < 0)
++		/* Chips that were just powered up take a moment to answer */
++		ret = read_poll_timeout(rtl8239_read, id, id >= 0,
++					10 * USEC_PER_MSEC,
++					RTL8239_POWER_UP_TIMEOUT_US, false,
++					priv, i, RTL8239_REG_ID);
++		if (ret)
+ 			return dev_err_probe(dev, id, "no answer at 0x%02x\n",
+ 					     priv->quad[i]->addr);
+ 		if (FIELD_GET(RTL8239_ID_MFR, id) != RTL8239_ID_MFR_REALTEK ||

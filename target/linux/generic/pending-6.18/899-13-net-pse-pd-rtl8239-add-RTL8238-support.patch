@@ -1,0 +1,427 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: James Sweeney <github@jmspswny.com>
+Date: Wed, 16 Dec 2026 14:00:06 -0500
+Subject: [PATCH] net: pse-pd: rtl8239: add RTL8238 support
+
+The RTL8238 has the RTL8239's two halves, broadcast address, firmware
+download, image format and status registers, but reports classes 0-4
+only. Its chip type register (0xe8) reads 1 like an RTL8239, so it is
+selected by compatible, with a chip info for what differs:
+
+- firmware names: realtek/rtl8238b.bin, and realtek/rtl8238c.bin for a C
+  part (chip type 2, untested: I have no RTL8238C)
+- LED select: the GPIO pins are switched to the LED function (0x88 bit 6)
+  once the firmware runs after a load, as the Ubiquiti firmware does.
+  The poll does this, so it also happens when the firmware only starts
+  after the last attempt was given up; a failure costs only the LEDs
+  and is logged
+- deferred first load: the poll worker loads the image instead of probe.
+  On the Flex the bus is bit-banged GPIO I2C, where the 22 KB download
+  takes about 3 s at 100 kHz. When the chip is already running the
+  firmware at that point, after a warm reboot, the load is skipped so
+  that the PDs keep their power; the watchdog reloads it once it stops
+- class codes, decoded as in TI's TPS23881 (SLVSF02E, table 9-13): 0xc
+  ("Class 4+ - Type-1 Limited", a class 4 PD on a port allocated 15.4 W)
+  as class 4, 0x5 and 0x6 as class 0. The RTL8239 decode is unchanged.
+
+Tested on a UniFi Switch Flex (RTL8238B) with class 4 PDs (EAP650,
+UAP-AC-M), in auto and in budget mode: deferred and skipped loads,
+detection, class and power readings, ethtool and netifd port control,
+LED select, and the watchdog reloading the firmware after a chip reset.
+
+Signed-off-by: James Sweeney <github@jmspswny.com>
+---
+ drivers/net/pse-pd/Kconfig           |   8 +-
+ drivers/net/pse-pd/realtek-rtl8239.c | 172 ++++++++++++++++++++++++---
+ 2 files changed, 158 insertions(+), 22 deletions(-)
+
+--- a/drivers/net/pse-pd/Kconfig
++++ b/drivers/net/pse-pd/Kconfig
+@@ -64,13 +64,13 @@ config PSE_ICPLUS_IP804
+ 	  module will be called icplus_ip804.
+ 
+ config PSE_REALTEK_RTL8239
+-	tristate "Realtek RTL8239 PSE controller"
++	tristate "Realtek RTL8238/RTL8239 PSE controller"
+ 	depends on I2C
+ 	select FW_LOADER
+ 	help
+-	  This module provides support for the Realtek RTL8239 PoE PSE
+-	  controller, driven directly over I2C without a PSE
+-	  microcontroller in front of it.
++	  This module provides support for the Realtek RTL8238 and RTL8239
++	  PoE PSE controllers, driven directly over I2C without a PSE
++	  microcontroller in front of them.
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called realtek-rtl8239.
+--- a/drivers/net/pse-pd/realtek-rtl8239.c
++++ b/drivers/net/pse-pd/realtek-rtl8239.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Realtek RTL8239 PoE PSE controller driver
++ * Realtek RTL8238 and RTL8239 PoE PSE controller driver
+  *
+  * The RTL8239 is an 8-channel IEEE 802.3af/at/bt PSE controller. Its register
+  * map follows TI's TPS2388x (operating mode 0x12, power status 0x10, class
+@@ -26,6 +26,12 @@
+  * has no RTL8239 datasheet behind it; the meaning of the Realtek-specific
+  * registers (0xe8, 0xec, 0xf4) is inferred from that firmware.
+  *
++ * The RTL8238 is the 802.3af/at sibling, as found on later Ubiquiti UniFi
++ * Switch Flex revisions: the same halves, broadcast address, download,
++ * image format and status registers, but classes 0-4 only, and its GPIO
++ * pins have to be switched to the LED function after each load, as the
++ * Ubiquiti firmware does.
++ *
+  * Copyright (C) 2026 Ross Cawston <ross@r-sc.ca>
+  */
+ 
+@@ -61,11 +67,17 @@
+ #define RTL8239_REG_DET_CLASS		0x0c	/* + channel */
+ #define   RTL8239_CLASS			GENMASK(7, 4)
+ #define   RTL8239_CLASS_0		0xc
++/* RTL8238 class codes as in the TI TPS23881 (SLVSF02E, table 9-13) */
++#define   RTL8238_CLASS_0_RSVD		0x5
++#define   RTL8238_CLASS_0		0x6
++#define   RTL8238_CLASS_4_LIMITED	0xc	/* class 4 PD, port allocated 15.4 W */
+ #define   RTL8239_DETECT		GENMASK(3, 0)
+ #define   RTL8239_DETECT_VALID		0x4
+ #define RTL8239_REG_TEMP		0x2c
+ #define RTL8239_REG_CHAN_CURRENT	0x30	/* + 4 * channel, 16 bit LE */
+ #define RTL8239_REG_CHAN_VOLTAGE	0x32	/* + 4 * channel, 15 bit LE */
++#define RTL8238_REG_GPIO		0x88
++#define   RTL8238_GPIO_LED_SEL		BIT(6)
+ #define RTL8239_REG_CHIP_TYPE		0xe8
+ #define   RTL8239_TYPE_RTL8239C		2
+ #define RTL8239_REG_FW_STATUS		0xec
+@@ -98,17 +110,38 @@
+ #define RTL8239_UA_PER_LSB_X4096	125000
+ #define RTL8239_UV_PER_LSB_X512		1000000
+ 
++/**
++ * struct rtl8239_chip_info - what differs between the RTL8238 and RTL8239
++ * @fw_name: default firmware image
++ * @fw_name_c: default firmware image of a C part (chip type 2)
++ * @led_sel: switch the GPIO pins to the LED function once the firmware runs
++ * @defer_fw_load: load the firmware from the poll worker rather than probe;
++ *	on a bit-banged bus the download takes long enough to stall boot
++ * @max_class: highest PD class the chip reports with its own class code
++ */
++struct rtl8239_chip_info {
++	const char *fw_name;
++	const char *fw_name_c;
++	bool led_sel;
++	bool defer_fw_load;
++	u8 max_class;
++};
++
+ struct rtl8239_pi {
+ 	u8 chan[2];		/* chip channels 0-7, chan[1] only for 4-pair */
+ 	bool is_4p;
+ };
+ 
+ struct rtl8239_priv {
++	const struct rtl8239_chip_info *info;
+ 	struct i2c_client *quad[2];	/* channels 0-3 and 4-7 */
+ 	struct pse_controller_dev pcdev;
+ 	struct rtl8239_pi pi[RTL8239_MAX_CHANS];
+ 	const struct firmware *fw;
+ 	unsigned long next_fw_check;
++	bool fw_missing;		/* "no firmware" was logged */
++	bool fw_adopt;			/* firmware found, chip not checked yet */
++	bool led_pending;		/* LED select to set once the firmware runs */
+ 	unsigned long delivering;	/* PIs delivering at the last poll */
+ 	unsigned long poll_failed;	/* PIs whose last poll failed */
+ 	unsigned long restore;		/* PIs to restore after a firmware load */
+@@ -357,17 +390,39 @@ static int rtl8239_pi_det_class(struct r
+ 					RTL8239_REG_DET_CLASS + chan % RTL8239_QUAD_CHANS);
+ }
+ 
++/* PD class of a class code, -1 for none */
++static int rtl8239_class(struct rtl8239_priv *priv, u8 code)
++{
++	if (code >= 1 && code <= priv->info->max_class)
++		return code;
++
++	/* RTL8239: as the MokerLink firmware reports a class 0 PD */
++	if (priv->info->max_class > 4)
++		return code == RTL8239_CLASS_0 ? 0 : -1;
++
++	switch (code) {
++	case RTL8238_CLASS_4_LIMITED:
++		return 4;
++	case RTL8238_CLASS_0_RSVD:
++	case RTL8238_CLASS_0:
++		return 0;
++	default:
++		return -1;
++	}
++}
++
+ /* Class of the PD on the PI's first channel; 0 when none was found */
+ static int rtl8239_pi_get_pw_class(struct pse_controller_dev *pcdev, int id)
+ {
++	struct rtl8239_priv *priv = to_rtl8239(pcdev);
+ 	int ret, class;
+ 
+-	ret = rtl8239_pi_det_class(to_rtl8239(pcdev), id);
++	ret = rtl8239_pi_det_class(priv, id);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	class = FIELD_GET(RTL8239_CLASS, ret);
+-	return class >= 1 && class <= 8 ? class : 0;
++	class = rtl8239_class(priv, FIELD_GET(RTL8239_CLASS, ret));
++	return class < 0 ? 0 : class;
+ }
+ 
+ /* Power in mW a PSE allots to a PD of each class, IEEE 802.3 table 145-16 */
+@@ -564,6 +619,18 @@ static int rtl8239_fw_load_once(struct r
+ 	return val < 0 ? val : 0;
+ }
+ 
++/* RTL8238: the pins come up as GPIOs after every load */
++static int rtl8239_set_led_sel(struct rtl8239_priv *priv)
++{
++	int ret;
++
++	ret = rtl8239_read(priv, 0, RTL8238_REG_GPIO);
++	if (ret < 0)
++		return ret;
++
++	return rtl8239_write(priv, 0, RTL8238_REG_GPIO, ret | RTL8238_GPIO_LED_SEL);
++}
++
+ static int rtl8239_fw_load(struct rtl8239_priv *priv)
+ {
+ 	struct device *dev = priv->pcdev.dev;
+@@ -573,11 +640,14 @@ static int rtl8239_fw_load(struct rtl823
+ 		ret = rtl8239_fw_load_once(priv);
+ 		if (!ret) {
+ 			dev_info(dev, "firmware running (%zu bytes)\n", priv->fw->size);
+-			return 0;
++			break;
+ 		}
+ 		dev_warn(dev, "firmware load failed: %d\n", ret);
+ 	}
+ 
++	/* Also after a load that was given up, as the firmware can still start */
++	priv->led_pending = priv->info->led_sel;
++
+ 	return ret;
+ }
+ 
+@@ -587,7 +657,7 @@ static const char *rtl8239_fw_name(struc
+ 
+ 	if (device_property_read_string(priv->pcdev.dev, "firmware-name", &name))
+ 		name = priv->chip_type == RTL8239_TYPE_RTL8239C ?
+-		       "realtek/rtl8239c-bt.bin" : "realtek/rtl8239-bt.bin";
++		       priv->info->fw_name_c : priv->info->fw_name;
+ 
+ 	return name;
+ }
+@@ -616,6 +686,42 @@ static bool rtl8239_get_fw(struct rtl823
+ }
+ 
+ /*
++ * Take over firmware that a warm reboot left running. The pins still have
++ * to be switched to the LED function. Limits that the previous user of the
++ * chip set (such as the stock firmware) are not reset until the next power
++ * cycle.
++ */
++static void rtl8239_fw_adopt(struct rtl8239_priv *priv)
++{
++	priv->fw_adopt = false;
++	priv->led_pending = priv->info->led_sel;
++	dev_info(priv->pcdev.dev, "firmware already running, not reloading\n");
++}
++
++/*
++ * RTL8238: switch the pins to the LED function once the firmware runs. A
++ * failure only costs the LEDs, so it is logged and not tried again until the
++ * next load.
++ */
++static void rtl8239_led_sel_poll(struct rtl8239_priv *priv)
++{
++	int ret;
++
++	if (!priv->led_pending)
++		return;
++
++	ret = rtl8239_read(priv, 0, RTL8239_REG_FW_STATUS);
++	if (ret < 0 || !(ret & RTL8239_FW_RUNNING))
++		return;
++
++	priv->led_pending = false;
++	ret = rtl8239_set_led_sel(priv);
++	if (ret)
++		dev_warn(priv->pcdev.dev, "cannot switch the pins to the LED function: %d\n",
++			 ret);
++}
++
++/*
+  * Every RTL8239_FW_CHECK_INTERVAL: load the firmware once it has been
+  * installed, or reload it if the chip stopped running it. This can switch
+  * the PIs off even when the load fails; the polling restores them.
+@@ -623,6 +729,7 @@ static bool rtl8239_get_fw(struct rtl823
+ static void rtl8239_fw_watchdog(struct rtl8239_priv *priv)
+ {
+ 	struct pse_controller_dev *pcdev = &priv->pcdev;
++	bool found = false;
+ 	int ret;
+ 
+ 	if (time_before(jiffies, priv->next_fw_check))
+@@ -630,14 +737,38 @@ static void rtl8239_fw_watchdog(struct r
+ 	priv->next_fw_check = jiffies + RTL8239_FW_CHECK_INTERVAL;
+ 
+ 	if (!priv->fw) {
+-		if (!rtl8239_get_fw(priv))
++		if (!rtl8239_get_fw(priv)) {
++			if (!priv->fw_missing)
++				dev_info(pcdev->dev, "no firmware %s yet, looking again every %d s\n",
++					 rtl8239_fw_name(priv),
++					 RTL8239_FW_CHECK_INTERVAL / HZ);
++			priv->fw_missing = true;
+ 			return;
++		}
+ 		dev_info(pcdev->dev, "found %s\n", rtl8239_fw_name(priv));
+-	} else {
++		found = true;
++		/*
++		 * Without a load at probe, a warm reboot can leave the chip
++		 * running its firmware: keep the PDs powered and reload only
++		 * once it stops
++		 */
++		priv->fw_adopt = priv->info->defer_fw_load;
++	}
++
++	if (!found || priv->fw_adopt) {
++		/* A failed read is tried again at the next check */
+ 		ret = rtl8239_read(priv, 0, RTL8239_REG_FW_STATUS);
+-		if (ret < 0 || (ret & RTL8239_FW_RUNNING))
++		if (ret < 0)
++			return;
++		if (ret & RTL8239_FW_RUNNING) {
++			if (priv->fw_adopt)
++				rtl8239_fw_adopt(priv);
+ 			return;
+-		dev_warn(pcdev->dev, "firmware stopped (status 0x%02x), reloading\n", ret);
++		}
++		if (!priv->fw_adopt)
++			dev_warn(pcdev->dev, "firmware stopped (status 0x%02x), reloading\n",
++				 ret);
++		priv->fw_adopt = false;
+ 	}
+ 
+ 	priv->restore = GENMASK(RTL8239_MAX_CHANS - 1, 0);
+@@ -695,10 +826,10 @@ static int rtl8239_pi_pd_found(struct rt
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	class = FIELD_GET(RTL8239_CLASS, ret);
+-	*pd_class = class >= 1 && class <= 8 ? class : 0;
++	class = rtl8239_class(priv, FIELD_GET(RTL8239_CLASS, ret));
++	*pd_class = class < 0 ? 0 : class;
+ 	return FIELD_GET(RTL8239_DETECT, ret) == RTL8239_DETECT_VALID &&
+-	       ((class >= 1 && class <= 8) || class == RTL8239_CLASS_0);
++	       class >= 0;
+ }
+ 
+ /*
+@@ -828,6 +959,7 @@ static int rtl8239_map_event(int irq, st
+ 	int i, ret;
+ 
+ 	rtl8239_fw_watchdog(priv);
++	rtl8239_led_sel_poll(priv);
+ 
+ 	for (i = 0; i < pcdev->nr_lines; i++) {
+ 		if (!pcdev->pi[i].np)
+@@ -1022,6 +1154,10 @@ static int rtl8239_probe(struct i2c_clie
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
++	priv->info = i2c_get_match_data(client);
++	if (!priv->info)
++		return -ENODEV;
++
+ 	priv->pcdev.dev = dev;
+ 	priv->quad[0] = client;
+ 	priv->quad[1] = i2c_new_ancillary_device(client, "quad1", client->addr + 1);
+@@ -1062,15 +1198,19 @@ static int rtl8239_probe(struct i2c_clie
+ 		return ret;
+ 
+ 	/* Optional: without it the chip is used as it is until it shows up */
+-	if (rtl8239_get_fw(priv)) {
++	if (priv->info->defer_fw_load) {
++		dev_info(dev, "loading %s from the poll worker\n", rtl8239_fw_name(priv));
++	} else if (rtl8239_get_fw(priv)) {
+ 		ret = rtl8239_fw_load(priv);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "cannot load the firmware\n");
+ 	} else {
+ 		dev_info(dev, "no firmware %s yet, looking again every %d s\n",
+ 			 rtl8239_fw_name(priv), RTL8239_FW_CHECK_INTERVAL / HZ);
++		priv->fw_missing = true;
+ 	}
+-	priv->next_fw_check = jiffies + RTL8239_FW_CHECK_INTERVAL;
++	priv->next_fw_check = priv->info->defer_fw_load ? jiffies :
++			      jiffies + RTL8239_FW_CHECK_INTERVAL;
+ 
+ 	ret = rtl8239_read(priv, 0, RTL8239_REG_FW_STATUS);
+ 	temp = rtl8239_read(priv, 0, RTL8239_REG_TEMP);
+@@ -1078,7 +1218,8 @@ static int rtl8239_probe(struct i2c_clie
+ 		 FIELD_GET(RTL8239_ID_REV, id), priv->chip_type, ret,
+ 		 temp < 0 ? temp : temp * 652 / 1000 - 20);
+ 	/* A warm reboot keeps the chip powered and running its firmware */
+-	if (!priv->fw && ret > 0 && (ret & RTL8239_FW_RUNNING))
++	if (!priv->info->defer_fw_load && !priv->fw && ret > 0 &&
++	    (ret & RTL8239_FW_RUNNING))
+ 		dev_warn(dev, "firmware still running from before the reboot: install %s, or PoE stops at the next power cycle\n",
+ 			 rtl8239_fw_name(priv));
+ 
+@@ -1106,14 +1247,30 @@ static int rtl8239_probe(struct i2c_clie
+ 	return 0;
+ }
+ 
++static const struct rtl8239_chip_info rtl8238_info = {
++	.fw_name = "realtek/rtl8238b.bin",
++	.fw_name_c = "realtek/rtl8238c.bin",
++	.led_sel = true,
++	.defer_fw_load = true,
++	.max_class = 4,
++};
++
++static const struct rtl8239_chip_info rtl8239_info = {
++	.fw_name = "realtek/rtl8239-bt.bin",
++	.fw_name_c = "realtek/rtl8239c-bt.bin",
++	.max_class = 8,
++};
++
+ static const struct i2c_device_id rtl8239_id[] = {
+-	{ "rtl8239" },
++	{ "rtl8238b", (kernel_ulong_t)&rtl8238_info },
++	{ "rtl8239", (kernel_ulong_t)&rtl8239_info },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(i2c, rtl8239_id);
+ 
+ static const struct of_device_id rtl8239_of_match[] = {
+-	{ .compatible = "realtek,rtl8239" },
++	{ .compatible = "realtek,rtl8238b", .data = &rtl8238_info },
++	{ .compatible = "realtek,rtl8239", .data = &rtl8239_info },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, rtl8239_of_match);
+@@ -1128,7 +1285,9 @@ static struct i2c_driver rtl8239_driver
+ };
+ module_i2c_driver(rtl8239_driver);
+ 
++MODULE_FIRMWARE("realtek/rtl8238b.bin");
++MODULE_FIRMWARE("realtek/rtl8238c.bin");
+ MODULE_FIRMWARE("realtek/rtl8239-bt.bin");
+ MODULE_FIRMWARE("realtek/rtl8239c-bt.bin");
+-MODULE_DESCRIPTION("Realtek RTL8239 PoE PSE controller");
++MODULE_DESCRIPTION("Realtek RTL8238/RTL8239 PoE PSE controller");
+ MODULE_LICENSE("GPL");
